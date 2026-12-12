@@ -86,13 +86,12 @@ chmod +x servermonitor server.py
 ./servermonitor setup
 ```
 
-The interactive wizard guides you through:
-1. **Network Binding**: Localhost `127.0.0.1` (recommended) or private LAN IP.
-2. **Port**: Default `8080` (customizable).
-3. **Security Token**: Generate a secure 32-character random access token or set custom credentials.
-4. **Sampling & Conservation**: Configure the 2-second live sampling cadence and inactivity pause timeout.
-5. **Deployment**: Standalone CLI, PM2 process, or systemd daemon.
-6. **Remote Access**: Generates tailored SSH port forwarding commands and guides Tailscale, Caddy, and Nginx configurations.
+The 5-step interactive wizard guides you through:
+1. **Network Binding & Port**: Bind to `127.0.0.1` (default), `0.0.0.0`, or a custom IP on your chosen port (default `8080`). When Tailscale is active, it also offers direct Tailscale IP (`100.x.y.z`) binding or **Tailscale Serve** (`HTTPS *.ts.net -> 127.0.0.1`).
+2. **Access Security & Authentication**: Configure reverse-proxy `allowed_hosts` and set or auto-generate a secure access token (48-character hex, minimum 24 characters; mandatory for non-loopback, reverse-proxied, or Tailscale Serve deployments, and preserved on re-run).
+3. **Telemetry Cadence**: Configure the live sampling interval and inactivity pause timeout.
+4. **Configuration Save**: Atomically saves `config.json` with strict `0600` permissions.
+5. **Remote Access & Deployment**: Prints tailored URLs and SSH tunnel commands, optionally applies `tailscale serve --bg`, and provides standalone, PM2, and systemd commands (`--generate-systemd` automatically orders startup after `tailscaled.service` when bound to a Tailscale IP).
 
 ---
 
@@ -186,16 +185,17 @@ Open `http://127.0.0.1:8080` in your local computer's browser. Traffic is end-to
 ### 2. Tailscale Private Mesh Network
 
 If using [Tailscale](https://tailscale.com):
-1. Install Tailscale: `curl -fsSL https://tailscale.com/install.sh | sh`
-2. Connect the node: `tailscale up`
-3. In `config.json`, set your authentication token and add your Tailscale IP/domain to `allowed_hosts`:
-   ```json
-   {
-     "auth_token": "your-secret-token-min-24-chars",
-     "allowed_hosts": ["127.0.0.1", "localhost", "100.*", "*.ts.net"]
-   }
+1. Install and connect Tailscale:
+   ```bash
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up
    ```
-4. Access via your private Tailnet URL: `http://100.x.y.z:8080`
+2. Run `./servermonitor setup` — when Tailscale is connected, Step 1 automatically detects your `100.x.y.z` IP and MagicDNS name and lets you choose between:
+   - **Tailscale Serve (Recommended)**: Keeps ServerMonitor bound to `127.0.0.1:8080` and proxies encrypted HTTPS (`https://<node>.<tailnet>.ts.net`) via `tailscale serve --bg http://127.0.0.1:8080`, with a mandatory `auth_token`.
+   - **Direct Tailscale IP Binding**: Binds directly to your `100.x.y.z` address with a mandatory `auth_token` (and `./servermonitor systemd` automatically adds `After=network-online.target tailscaled.service`).
+
+> [!NOTE]
+> `*.ts.net` MagicDNS hostnames and Tailscale CGNAT IPs (`100.64.0.0/10`) are automatically accepted by Host-header validation without extra `allowed_hosts` entries.
 
 ### 3. HTTPS via Caddy (Automatic SSL)
 
