@@ -3182,15 +3182,8 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
         # Tailscale domain (*.ts.net) or CGNAT IP (100.64.0.0/10)
-        if hostname_lower.endswith(".ts.net"):
+        if hostname_lower.endswith(".ts.net") or is_tailscale_ip(hostname):
             return True
-        if hostname.startswith("100."):
-            parts = hostname.split(".")
-            if len(parts) == 4 and all(p.isdigit() for p in parts):
-                b1 = int(parts[0])
-                b2 = int(parts[1])
-                if b1 == 100 and (64 <= b2 <= 127):
-                    return True
 
         # Subdomain / wildcard matching (e.g. *.example.com or .example.com)
         for pattern in custom_allowed:
@@ -3409,7 +3402,7 @@ def generate_pm2_config(app_name="servermonitor", script_path=None, port=8080, h
 """
 
 
-def generate_systemd_service(user=None, exec_start=None, working_dir=None):
+def generate_systemd_service(user=None, exec_start=None, working_dir=None, after_tailscale=False):
     """Generates a hardened, read-only systemd service definition."""
     if not user:
         sudo_user = os.environ.get("SUDO_USER")
@@ -3429,9 +3422,15 @@ def generate_systemd_service(user=None, exec_start=None, working_dir=None):
     if not working_dir:
         working_dir = os.path.dirname(os.path.abspath(__file__))
 
+    unit_ordering = (
+        "After=network-online.target tailscaled.service\nWants=network-online.target tailscaled.service"
+        if after_tailscale
+        else "After=network.target"
+    )
+
     return f"""[Unit]
 Description=ServerMonitor Universal Linux Monitoring Service
-After=network.target
+{unit_ordering}
 
 [Service]
 Type=simple
@@ -3474,9 +3473,220 @@ def get_local_ip():
         s.close()
 
 
+def is_tailscale_ip(host):
+    """Returns True if host is within the Tailscale CGNAT IPv4 range (100.64.0.0/10)."""
+    if not host or not isinstance(host, str):
+        return False
+    parts = host.strip().split(".")
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
+        return False
+    octets = [int(p) for p in parts]
+    if any(o < 0 or o > 255 for o in octets):
+        return False
+    return octets[0] == 100 and (64 <= octets[1] <= 127)
+
+
+def get_tailscale_info():
+    """Detects Tailscale CLI availability, active IPv4 address, and MagicDNS hostname."""
+    info = {"installed": False, "connected": False, "ip": None, "dns_name": None}
+    ts_bin = shutil.which("tailscale")
+    if not ts_bin:
+        return info
+    info["installed"] = True
+
+    try:
+        res = subprocess.run(
+            [ts_bin, "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                ip = line.strip()
+                if ip:
+                    info["ip"] = ip
+                    info["connected"] = True
+                    break
+    except Exception:
+        pass
+
+    if info["connected"]:
+        try:
+            res = subprocess.run(
+                [ts_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                self_node = data.get("Self") or {}
+                dns_name = (self_node.get("DNSName") or "").rstrip(".")
+                if dns_name:
+                    info["dns_name"] = dns_name
+        except Exception:
+            pass
+
+    return info
+
+
 # ============================================================
 # MODERN INTERACTIVE CLI SETUP WIZARD
 # ============================================================
+
+def _read_secret_or_input(prompt):
+    """Reads a secret via getpass on an interactive TTY, falling back to input()."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        try:
+            import getpass
+            return getpass.getpass(prompt).strip()
+        except Exception:
+            pass
+    return input(prompt).strip()
+
+
+def _prompt_access_token(existing_token=""):
+    """Prompts for an access token with minimum-length enforcement and generation."""
+    has_valid_existing = bool(existing_token and len(existing_token) >= MIN_TOKEN_LENGTH)
+    while True:
+        if has_valid_existing:
+            prompt = (
+                f"  Enter access token (min {MIN_TOKEN_LENGTH} chars, "
+                "press Enter to keep existing, or 'new' to generate): "
+            )
+        else:
+            prompt = f"  Enter access token (min {MIN_TOKEN_LENGTH} chars, or press Enter to generate): "
+
+        token_input = _read_secret_or_input(prompt)
+        if not token_input:
+            if has_valid_existing:
+                print("  -> Keeping existing access token.")
+                return existing_token
+            generated = secrets.token_hex(24)
+            print(f"  -> Generated secure access token: {generated}")
+            return generated
+        if has_valid_existing and token_input.lower() in ("new", "generate"):
+            generated = secrets.token_hex(24)
+            print(f"  -> Generated new secure access token: {generated}")
+            return generated
+        if len(token_input) < MIN_TOKEN_LENGTH:
+            print(f"  [!] Token too weak ({len(token_input)} chars). Minimum length is {MIN_TOKEN_LENGTH} characters.")
+            continue
+        print("  -> Custom access token accepted.")
+        return token_input
+
+
+def _prompt_network_binding(config, ts_info):
+    """Prompts for bind address and port, integrating Tailscale options when active."""
+    tailscale_serve_requested = False
+
+    if ts_info["connected"]:
+        ts_ip = ts_info["ip"]
+        ts_label = f"{ts_ip} ({ts_info['dns_name']})" if ts_info.get("dns_name") else ts_ip
+        print(f"  Tailscale detected: {ts_label}")
+        print("  Select bind address:")
+        print("    1) 127.0.0.1        - Localhost only (for SSH tunnel or Tailscale Serve)")
+        print(f"    2) {ts_ip:<16} - Tailscale interface only (direct tailnet HTTP)")
+        print("    3) 0.0.0.0          - All interfaces (LAN + Tailscale)")
+        print("    4) Custom IP        - Enter a specific bind address")
+
+        if config.host in ("127.0.0.1", "localhost", "::1"):
+            default_choice = "1"
+        elif config.host == ts_ip:
+            default_choice = "2"
+        elif config.host == "0.0.0.0":
+            default_choice = "3"
+        else:
+            default_choice = "4"
+
+        while True:
+            bind_choice = input(f"  Bind choice [1-4, default {default_choice}]: ").strip() or default_choice
+            if bind_choice == "1":
+                config.host = "127.0.0.1"
+                break
+            if bind_choice == "2":
+                config.host = ts_ip
+                break
+            if bind_choice == "3":
+                config.host = "0.0.0.0"
+                break
+            if bind_choice == "4":
+                custom_default = config.host if default_choice == "4" else "127.0.0.1"
+                custom_host = input(f"  Enter custom bind address [{custom_default}]: ").strip()
+                config.host = custom_host or custom_default
+                break
+            if "." in bind_choice or ":" in bind_choice or bind_choice == "localhost":
+                config.host = bind_choice
+                break
+            print("  [!] Invalid selection. Enter 1-4 or a valid IP address.")
+
+        if config.host in ("127.0.0.1", "localhost", "::1"):
+            serve_choice = input(
+                "  Expose via Tailscale Serve (HTTPS *.ts.net -> 127.0.0.1)? [y/N]: "
+            ).strip().lower()
+            tailscale_serve_requested = serve_choice in ("y", "yes")
+    else:
+        if ts_info["installed"]:
+            print("  (Note: Tailscale CLI detected, but node is offline/logged out; using manual bind address)")
+        host_input = input(f"  Bind address [{config.host}]: ").strip()
+        if host_input:
+            config.host = host_input
+
+    while True:
+        port_input = input(f"  Port [{config.port}]: ").strip()
+        if not port_input:
+            break
+        if port_input.isdigit() and 1 <= int(port_input) <= 65535:
+            config.port = int(port_input)
+            break
+        print("  [!] Invalid port. Please enter a number between 1 and 65535.")
+
+    return tailscale_serve_requested
+
+
+def _apply_tailscale_serve(port, ts_info):
+    """Optionally configures Tailscale Serve to proxy HTTPS tailnet traffic to localhost."""
+    serve_target = f"http://127.0.0.1:{port}"
+    ts_bin = shutil.which("tailscale") or "tailscale"
+    apply_serve = input(
+        f"  Apply Tailscale Serve rule now (tailscale serve --bg {serve_target})? [Y/n]: "
+    ).strip().lower()
+    if apply_serve not in ("", "y", "yes"):
+        print(f"  Tailscale Serve:   Run when ready: sudo tailscale serve --bg {serve_target}")
+        return
+
+    try:
+        res = subprocess.run(
+            [ts_bin, "serve", "--bg", serve_target],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            print("  [✓] Tailscale Serve enabled in background.")
+            if ts_info.get("dns_name"):
+                print(f"  Tailscale HTTPS:   https://{ts_info['dns_name']}")
+            print("  Manage/Disable:    tailscale serve status | sudo tailscale serve reset")
+        else:
+            err_msg = (res.stderr or res.stdout or "").strip()
+            print(f"  [!] Tailscale Serve could not be applied automatically: {err_msg}")
+            print(f"  [i] Run manually with elevated privileges if needed:")
+            print(f"      sudo tailscale serve --bg {serve_target}")
+    except subprocess.TimeoutExpired as e:
+        out_parts = []
+        for stream in (e.stdout, e.stderr):
+            if stream:
+                out_parts.append(stream.decode(errors="replace") if isinstance(stream, bytes) else stream)
+        msg = "\n".join(out_parts).strip()
+        if msg:
+            print(f"  [!] Tailscale Serve output:\n      {msg}")
+        print(f"  [!] Tailscale Serve timed out waiting for confirmation.")
+        print(f"  [i] Run manually: sudo tailscale serve --bg {serve_target}")
+    except Exception as e:
+        print(f"  [!] Could not execute tailscale serve automatically: {e}")
+        print(f"  [i] Run manually: sudo tailscale serve --bg {serve_target}")
+
 
 def run_interactive_setup(config_file=None):
     """Interactive CLI setup wizard with validation and deployment configuration."""
@@ -3485,71 +3695,42 @@ def run_interactive_setup(config_file=None):
     print("=" * 64 + "\n")
 
     config = Config(config_file=config_file)
+    ts_info = get_tailscale_info()
 
-    # 1. Host and Port
+    # 1. Host and Port (with Tailscale detection & binding options)
     print("[1/5] Network Binding & Port")
-    host_input = input(f"  Bind address [{config.host}]: ").strip()
-    if host_input:
-        config.host = host_input
-
-    port_input = input(f"  Port [{config.port}]: ").strip()
-    if port_input and port_input.isdigit():
-        config.port = int(port_input)
+    tailscale_serve_requested = _prompt_network_binding(config, ts_info)
 
     # 2. Authentication
     print("\n[2/5] Access Security & Authentication")
     is_loopback = config.host in ("127.0.0.1", "localhost", "::1")
-    gen_token = secrets.token_hex(24)
 
-    # Reverse proxy / Domain check
-    rev_choice = input(f"  Will ServerMonitor be accessed via reverse proxy (Caddy/Nginx) or domain? [y/N]: ").strip().lower()
-    is_proxied = rev_choice in ("y", "yes")
-    if is_proxied:
-        dom_input = input(f"  Enter allowed domain or host pattern (e.g. monitor.example.com or *): ").strip()
-        if dom_input and dom_input not in config.data["allowed_hosts"]:
-            config.data["allowed_hosts"].append(dom_input)
+    if tailscale_serve_requested:
+        is_proxied = True
+        print("  [i] Tailscale Serve selected: requests proxy locally via 127.0.0.1 (*.ts.net allowed).")
+    else:
+        rev_choice = input("  Will ServerMonitor be accessed via reverse proxy (Caddy/Nginx) or domain? [y/N]: ").strip().lower()
+        is_proxied = rev_choice in ("y", "yes")
+        if is_proxied:
+            dom_input = input("  Enter allowed domain or host pattern (e.g. monitor.example.com or *): ").strip()
+            if dom_input and dom_input not in config.data["allowed_hosts"]:
+                config.data["allowed_hosts"].append(dom_input)
 
     if not is_loopback or is_proxied:
-        print("  [!] Notice: Non-loopback or reverse-proxied deployment detected.")
+        if tailscale_serve_requested:
+            print("  [!] Notice: Tailscale Serve exposes the dashboard to your tailnet.")
+        else:
+            print("  [!] Notice: Non-loopback or reverse-proxied deployment detected.")
         print(f"  [!] An access token (min {MIN_TOKEN_LENGTH} chars) is MANDATORY to prevent unauthorized access.")
-        while True:
-            try:
-                import getpass
-                token_input = getpass.getpass(f"  Enter access token (min {MIN_TOKEN_LENGTH} chars, or press Enter to generate): ").strip()
-            except Exception:
-                token_input = input(f"  Enter access token (min {MIN_TOKEN_LENGTH} chars, or press Enter to generate): ").strip()
-
-            if not token_input:
-                config.auth_token = gen_token
-                print(f"  -> Generated secure access token: {config.auth_token}")
-                break
-            elif len(token_input) < MIN_TOKEN_LENGTH:
-                print(f"  [!] Token too weak ({len(token_input)} chars). Minimum length is {MIN_TOKEN_LENGTH} characters.")
-            else:
-                config.auth_token = token_input
-                print("  -> Custom access token accepted.")
-                break
+        config.auth_token = _prompt_access_token(existing_token=config.auth_token)
     else:
         print("  (Tip: A secret token protects your dashboard when accessible over LAN/WAN)")
-        auth_choice = input(f"  Set access token? [y/N]: ").strip().lower()
-        if auth_choice in ("y", "yes"):
-            while True:
-                try:
-                    import getpass
-                    token_input = getpass.getpass(f"  Enter token (min {MIN_TOKEN_LENGTH} chars, or press Enter to generate): ").strip()
-                except Exception:
-                    token_input = input(f"  Enter token (min {MIN_TOKEN_LENGTH} chars, or press Enter to generate): ").strip()
-
-                if not token_input:
-                    config.auth_token = gen_token
-                    print(f"  -> Generated secure access token: {config.auth_token}")
-                    break
-                elif len(token_input) < MIN_TOKEN_LENGTH:
-                    print(f"  [!] Token too weak ({len(token_input)} chars). Minimum length is {MIN_TOKEN_LENGTH} characters.")
-                else:
-                    config.auth_token = token_input
-                    print("  -> Custom access token accepted.")
-                    break
+        has_existing = bool(config.auth_token)
+        auth_prompt = "  Keep/update access token? [Y/n]: " if has_existing else "  Set access token? [y/N]: "
+        auth_choice = input(auth_prompt).strip().lower()
+        enable_auth = (auth_choice not in ("n", "no")) if has_existing else (auth_choice in ("y", "yes"))
+        if enable_auth:
+            config.auth_token = _prompt_access_token(existing_token=config.auth_token)
         else:
             config.auth_token = ""
             print("  -> Running in tokenless mode (Recommended for localhost / SSH tunnel only).")
@@ -3559,36 +3740,64 @@ def run_interactive_setup(config_file=None):
     interval_input = input(f"  Sampling interval in seconds [{config.sample_interval}]: ").strip()
     if interval_input:
         try:
-            config.data["sample_interval"] = float(interval_input)
+            val = float(interval_input)
+            if val > 0:
+                config.data["sample_interval"] = val
+            else:
+                print("  [!] Sampling interval must be > 0; keeping previous value.")
         except ValueError:
-            pass
+            print("  [!] Invalid number; keeping previous value.")
 
     timeout_input = input(f"  Inactivity pause timeout in seconds [{config.inactivity_timeout}]: ").strip()
     if timeout_input:
         try:
-            config.data["inactivity_timeout"] = float(timeout_input)
+            val = float(timeout_input)
+            if val >= 0:
+                config.data["inactivity_timeout"] = val
+            else:
+                print("  [!] Inactivity timeout must be >= 0; keeping previous value.")
         except ValueError:
-            pass
+            print("  [!] Invalid number; keeping previous value.")
 
     # 4. Save Config
     print("\n[4/5] Saving Configuration")
-    config.save()
-    print(f"  [✓] Configuration securely saved to: {config.config_file} (mode 0600)")
+    if config.save():
+        print(f"  [✓] Configuration securely saved to: {config.config_file} (mode 0600)")
+    else:
+        print(f"  [!] Warning: Failed to save configuration to: {config.config_file}")
 
-    # 5. Remote Access Guidance
+    # 5. Remote Access Guidance (and Tailscale Serve activation if chosen)
     print("\n[5/5] Remote Access & Deployment Guidance")
     lan_ip = get_local_ip()
-    print(f"  Local Access:      http://127.0.0.1:{config.port}")
-    if config.host != "127.0.0.1":
+    if config.host in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        print(f"  Local Access:      http://127.0.0.1:{config.port}")
+    if config.host == "0.0.0.0":
         print(f"  LAN Access:        http://{lan_ip}:{config.port}")
-    print(f"  SSH Tunnel:        {generate_ssh_tunnel_command(port=config.port, host=lan_ip)}")
+        if ts_info["connected"]:
+            print(f"  Tailscale Access:  http://{ts_info['ip']}:{config.port}")
+    elif is_tailscale_ip(config.host):
+        print(f"  Tailscale Access:  http://{config.host}:{config.port}")
+        if ts_info.get("dns_name"):
+            print(f"  Tailscale DNS:     http://{ts_info['dns_name']}:{config.port}")
+    elif config.host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"  Network Access:    http://{config.host}:{config.port}")
 
-    # Tailscale Check
-    tailscale_bin = shutil.which("tailscale")
-    if tailscale_bin:
-        print("  Tailscale Status:  Detected installed. You can bind to your Tailscale 100.x.y.z IP.")
+    tunnel_host = lan_ip if config.host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") else config.host
+    print(f"  SSH Tunnel:        {generate_ssh_tunnel_command(port=config.port, host=tunnel_host)}")
+
+    if tailscale_serve_requested and ts_info["connected"]:
+        _apply_tailscale_serve(config.port, ts_info)
+    elif ts_info["connected"]:
+        print(f"  Tailscale Status:  Connected ({ts_info['ip']})")
+        if config.host in ("127.0.0.1", "localhost", "::1"):
+            print(f"  Tailscale Serve:   sudo tailscale serve --bg http://127.0.0.1:{config.port}")
+    elif ts_info["installed"]:
+        print("  Tailscale Status:  Installed, but offline/logged out (run 'sudo tailscale up' to connect).")
     else:
         print("  Tailscale Status:  Not installed. (Tip: Install Tailscale for zero-config encrypted mesh access)")
+
+    if is_tailscale_ip(config.host):
+        print("  Systemd Note:      Generated unit will wait for tailscaled.service automatically.")
 
     # Deployment choice
     print("\n" + "-" * 64)
@@ -3700,7 +3909,8 @@ def main():
         return
 
     if args.generate_systemd:
-        print(generate_systemd_service(user=args.user))
+        cfg = Config(config_file=args.config)
+        print(generate_systemd_service(user=args.user, after_tailscale=is_tailscale_ip(cfg.host)))
         return
 
     if args.generate_pm2:

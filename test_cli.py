@@ -150,6 +150,168 @@ class TestCliAndConfig(unittest.TestCase):
             self.assertEqual(cm.exception.code, 1)
             self.assertIn("[✗] ServerMonitor is not running or unreachable", mock_out.getvalue())
 
+    def test_is_tailscale_ip(self):
+        self.assertTrue(server.is_tailscale_ip("100.64.0.1"))
+        self.assertTrue(server.is_tailscale_ip("100.68.83.76"))
+        self.assertTrue(server.is_tailscale_ip("100.127.255.254"))
+        self.assertFalse(server.is_tailscale_ip("100.63.255.254"))
+        self.assertFalse(server.is_tailscale_ip("100.128.0.1"))
+        self.assertFalse(server.is_tailscale_ip("100.64.0.999"))
+        self.assertFalse(server.is_tailscale_ip("127.0.0.1"))
+        self.assertFalse(server.is_tailscale_ip("node.ts.net"))
+        self.assertFalse(server.is_tailscale_ip(""))
+        self.assertFalse(server.is_tailscale_ip(None))
+
+    def test_get_tailscale_info(self):
+        from unittest.mock import patch, MagicMock
+
+        # Not installed
+        with patch("shutil.which", return_value=None):
+            info = server.get_tailscale_info()
+            self.assertEqual(info, {"installed": False, "connected": False, "ip": None, "dns_name": None})
+
+        # Installed but disconnected
+        with patch("shutil.which", return_value="/usr/bin/tailscale"), \
+             patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")):
+            info = server.get_tailscale_info()
+            self.assertEqual(info, {"installed": True, "connected": False, "ip": None, "dns_name": None})
+
+        # Connected with IP + MagicDNS
+        with patch("shutil.which", return_value="/usr/bin/tailscale"), \
+             patch("subprocess.run", side_effect=[
+                 MagicMock(returncode=0, stdout="100.68.83.76\n"),
+                 MagicMock(returncode=0, stdout=json.dumps({"Self": {"DNSName": "srv.tailnet.ts.net."}})),
+             ]):
+            info = server.get_tailscale_info()
+            self.assertEqual(info, {
+                "installed": True,
+                "connected": True,
+                "ip": "100.68.83.76",
+                "dns_name": "srv.tailnet.ts.net",
+            })
+
+    def test_systemd_service_generation_with_tailscale_binding(self):
+        from unittest.mock import patch
+        import io
+
+        unit = server.generate_systemd_service(
+            user="arch",
+            exec_start="/usr/bin/python3 /opt/servermonitor/server.py",
+            after_tailscale=True,
+        )
+        self.assertIn("After=network-online.target tailscaled.service", unit)
+        self.assertIn("Wants=network-online.target tailscaled.service", unit)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            cfg = server.Config(config_file=cfg_path)
+            cfg.host = "100.68.83.76"
+            cfg.save()
+
+            with patch("sys.argv", ["server.py", "--generate-systemd", "--config", cfg_path]), \
+                 patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                server.main()
+            self.assertIn("After=network-online.target tailscaled.service", mock_out.getvalue())
+
+    def test_setup_wizard_tailscale_serve_flow(self):
+        from unittest.mock import patch, MagicMock
+        import io
+
+        ts_info = {
+            "installed": True,
+            "connected": True,
+            "ip": "100.68.83.76",
+            "dns_name": "srv.tailnet.ts.net",
+        }
+        # Inputs:
+        # 1 (127.0.0.1), y (Tailscale Serve), 8080 (port), "" (generate token),
+        # 4.0 (sample interval), 15.0 (inactivity), y (apply tailscale serve now)
+        inputs = iter(["1", "y", "8080", "", "4.0", "15.0", "y"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            with patch("server.get_tailscale_info", return_value=ts_info), \
+                 patch("shutil.which", return_value="/usr/bin/tailscale"), \
+                 patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_run, \
+                 patch("sys.stdin.isatty", return_value=False), \
+                 patch("builtins.input", side_effect=lambda _="": next(inputs)), \
+                 patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                server.run_interactive_setup(config_file=cfg_path)
+
+            saved = server.Config(config_file=cfg_path)
+            self.assertEqual(saved.host, "127.0.0.1")
+            self.assertEqual(saved.port, 8080)
+            self.assertGreaterEqual(len(saved.auth_token), server.MIN_TOKEN_LENGTH)
+            self.assertEqual(saved.sample_interval, 4.0)
+            mock_run.assert_called_once_with(
+                ["/usr/bin/tailscale", "serve", "--bg", "http://127.0.0.1:8080"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertIn("https://srv.tailnet.ts.net", mock_out.getvalue())
+
+    def test_setup_wizard_tailscale_direct_bind_and_rerun_preserves_token(self):
+        from unittest.mock import patch
+        import io
+
+        ts_info = {
+            "installed": True,
+            "connected": True,
+            "ip": "100.68.83.76",
+            "dns_name": "srv.tailnet.ts.net",
+        }
+        valid_token = "a" * 24
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            # First run: bind to Tailscale IP (choice 2), no Caddy proxy, reject short token, accept valid token
+            inputs_run1 = iter(["2", "9090", "n", "short", valid_token, "", ""])
+            with patch("server.get_tailscale_info", return_value=ts_info), \
+                 patch("sys.stdin.isatty", return_value=False), \
+                 patch("builtins.input", side_effect=lambda _="": next(inputs_run1)), \
+                 patch("sys.stdout", new_callable=io.StringIO) as mock_out1:
+                server.run_interactive_setup(config_file=cfg_path)
+
+            saved1 = server.Config(config_file=cfg_path)
+            self.assertEqual(saved1.host, "100.68.83.76")
+            self.assertEqual(saved1.port, 9090)
+            self.assertEqual(saved1.auth_token, valid_token)
+            self.assertIn("Token too weak", mock_out1.getvalue())
+
+            # Second run: press Enter at defaults -> keeps Tailscale bind and existing token
+            inputs_run2 = iter(["", "", "", "", "", ""])
+            with patch("server.get_tailscale_info", return_value=ts_info), \
+                 patch("sys.stdin.isatty", return_value=False), \
+                 patch("builtins.input", side_effect=lambda _="": next(inputs_run2)), \
+                 patch("sys.stdout", new_callable=io.StringIO) as mock_out2:
+                server.run_interactive_setup(config_file=cfg_path)
+
+            saved2 = server.Config(config_file=cfg_path)
+            self.assertEqual(saved2.host, "100.68.83.76")
+            self.assertEqual(saved2.auth_token, valid_token)
+            self.assertIn("Keeping existing access token", mock_out2.getvalue())
+
+    def test_setup_wizard_without_tailscale(self):
+        from unittest.mock import patch
+        import io
+
+        ts_info = {"installed": False, "connected": False, "ip": None, "dns_name": None}
+        inputs = iter(["", "", "n", "n", "", ""])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            with patch("server.get_tailscale_info", return_value=ts_info), \
+                 patch("sys.stdin.isatty", return_value=False), \
+                 patch("builtins.input", side_effect=lambda _="": next(inputs)), \
+                 patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                server.run_interactive_setup(config_file=cfg_path)
+
+            saved = server.Config(config_file=cfg_path)
+            self.assertEqual(saved.host, "127.0.0.1")
+            self.assertEqual(saved.port, 8080)
+            self.assertEqual(saved.auth_token, "")
+            self.assertIn("Tailscale Status:  Not installed", mock_out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
